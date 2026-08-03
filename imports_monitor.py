@@ -7,6 +7,10 @@ from dataclasses import dataclass, field
 from threading import Lock, get_ident
 from typing import Callable, ClassVar, Type
 
+#: Stand-in constant in the trampoline body, swapped for the graft target. Must be
+#: a value the compiler stores in `co_consts`; see `graft_function_code`.
+_PLACEHOLDER = "__graft_target__"
+
 
 def graft_function_code(
     func_obj: types.FunctionType, target_func: Callable
@@ -34,15 +38,31 @@ def graft_function_code(
     if trampoline is None:
         ns = {}
         with warnings.catch_warnings():
-            # Silence "SyntaxWarning: 'int' object is not callable; perhaps you missed a comma?""
+            # Silence "SyntaxWarning: 'str' object is not callable; perhaps you missed a comma?""
             warnings.simplefilter("ignore", SyntaxWarning)
             # This uses an obscure but clever bytecode-level hack that lets you redirect
             # calls by swapping out the `co_consts` of a function object.
-            exec("def _trampoline(*args, **kwargs): return 0(*args, **kwargs)", ns)
+            #
+            # The placeholder must be a value the compiler is forced to store in
+            # `co_consts`. A small integer is not: since 3.14 CPython compiles it to
+            # `LOAD_SMALL_INT`, which encodes the value directly in the instruction and
+            # never consults `co_consts`, so replacing the constant has no effect and the
+            # call fails with "'int' object is not callable". A string is always loaded
+            # through `LOAD_CONST`.
+            exec(
+                f"def _trampoline(*args, **kwargs): return {_PLACEHOLDER!r}(*args, **kwargs)",
+                ns,
+            )
         trampoline = graft_function_code._trampoline = ns["_trampoline"]  # type: ignore
-        assert trampoline.__code__.co_consts == (None, 0)
-    # Replace co_consts[1] with our target function
-    new_code = trampoline.__code__.replace(co_consts=(None, target_func))
+        assert _PLACEHOLDER in trampoline.__code__.co_consts
+    # Replace the placeholder constant with our target function. Its index moved
+    # between releases -- 3.13 and earlier store the implicit return-None first --
+    # so find it rather than assuming a position.
+    consts = trampoline.__code__.co_consts
+    slot = consts.index(_PLACEHOLDER)
+    new_code = trampoline.__code__.replace(
+        co_consts=consts[:slot] + (target_func,) + consts[slot + 1 :]
+    )
     # Graft the new target function into func_obj by replacing its __code__
     func_code, func_obj.__code__ = func_obj.__code__, new_code
     # Reconstruct new callable with the original function body
