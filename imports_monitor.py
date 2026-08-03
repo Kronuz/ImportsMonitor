@@ -279,20 +279,25 @@ class ImportsMonitor:
         loader_class.exec_module = exec_module
 
         # Instrument get_code, which is called to retrieve the module's code.
+        # Like source_to_code below, this is optional: a loader is free not to
+        # define it, and wrapper loaders in particular may forward attributes from
+        # instances rather than exposing them on the class.
 
-        def get_code(*args, **kwargs):
-            start = time.perf_counter()
-            try:
-                return orig_get_code(*args, **kwargs)
-            finally:
-                duration = time.perf_counter() - start
-                td = cls._get_thread_data()
-                if td.stack:
-                    td.stack[-1]._get_code_duration = duration
+        if hasattr(loader_class, "get_code"):
 
-        orig_get_code = loader_class.get_code
-        loader["get_code"] = orig_get_code
-        loader_class.get_code = get_code
+            def get_code(*args, **kwargs):
+                start = time.perf_counter()
+                try:
+                    return orig_get_code(*args, **kwargs)
+                finally:
+                    duration = time.perf_counter() - start
+                    td = cls._get_thread_data()
+                    if td.stack:
+                        td.stack[-1]._get_code_duration = duration
+
+            orig_get_code = loader_class.get_code
+            loader["get_code"] = orig_get_code
+            loader_class.get_code = get_code
 
         # Instrument source_to_code, which is called to compile source code to bytecode.
         # This is typically only used (and only exists) for source-based modules (e.g., .py files).
