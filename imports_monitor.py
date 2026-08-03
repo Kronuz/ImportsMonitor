@@ -2,10 +2,11 @@ import importlib._bootstrap as bootstrap
 import time
 import types
 import warnings
+from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from threading import Lock, get_ident
-from typing import Callable, ClassVar, Type
+from typing import Any, Callable, ClassVar, Type
 
 #: Stand-in constant in the trampoline body, swapped for the graft target. Must be
 #: a value the compiler stores in `co_consts`; see `graft_function_code`.
@@ -13,7 +14,7 @@ _PLACEHOLDER = "__graft_target__"
 
 
 def graft_function_code(
-    func_obj: types.FunctionType, target_func: Callable
+    func_obj: types.FunctionType, target_func: Callable[..., Any]
 ) -> types.FunctionType:
     """
     Graft new behavior into an existing function object by replacing its bytecode.
@@ -36,7 +37,7 @@ def graft_function_code(
     """
     trampoline = getattr(graft_function_code, "_trampoline", None)
     if trampoline is None:
-        ns = {}
+        ns: dict[str, Any] = {}
         with warnings.catch_warnings():
             # Silence "SyntaxWarning: 'str' object is not callable; perhaps you missed a comma?""
             warnings.simplefilter("ignore", SyntaxWarning)
@@ -210,8 +211,8 @@ class ThreadState:
 class ImportsMonitor:
     _registry: ClassVar[dict[int, ThreadState]] = {}
     _lock: ClassVar[Lock] = Lock()
-    _original_find_spec_func: ClassVar[Callable | None] = None
-    _instrumented_loaders: ClassVar[dict[type, dict[str, Callable]]] = {}
+    _original_find_spec_func: ClassVar[Callable[..., Any] | None] = None
+    _instrumented_loaders: ClassVar[dict[type, dict[str, Callable[..., Any]]]] = {}
     _install_count: ClassVar[int] = 0
 
     @classmethod
@@ -223,13 +224,14 @@ class ImportsMonitor:
             return cls._registry[tid]
 
     @classmethod
-    def _instrument_loader_class(cls, loader_class) -> None:
-        loader = cls._instrumented_loaders[loader_class] = {}
+    def _instrument_loader_class(cls, loader_class: type[Any]) -> None:
+        loader: dict[str, Callable[..., Any]] = {}
+        cls._instrumented_loaders[loader_class] = loader
 
         # Instrument create_module, which is called when a module is created
         # from a spec. This is typically used for extension modules.
 
-        def create_module(*args, **kwargs):
+        def create_module(*args: Any, **kwargs: Any) -> Any:
             start = time.perf_counter()
             try:
                 module = orig_create_module(*args, **kwargs)
@@ -246,7 +248,7 @@ class ImportsMonitor:
 
         # Instrument exec_module, which is called to execute the module's code.
 
-        def exec_module(*args, **kwargs):
+        def exec_module(*args: Any, **kwargs: Any) -> Any:
             module = args[-1]  # we assume the last argument is the module object
             assert isinstance(module, types.ModuleType)
             td = cls._get_thread_data()
@@ -285,7 +287,7 @@ class ImportsMonitor:
 
         if hasattr(loader_class, "get_code"):
 
-            def get_code(*args, **kwargs):
+            def get_code(*args: Any, **kwargs: Any) -> Any:
                 start = time.perf_counter()
                 try:
                     return orig_get_code(*args, **kwargs)
@@ -304,7 +306,7 @@ class ImportsMonitor:
 
         if hasattr(loader_class, "source_to_code"):
 
-            def source_to_code(*args, **kwargs):
+            def source_to_code(*args: Any, **kwargs: Any) -> Any:
                 start = time.perf_counter()
                 try:
                     return orig_source_to_code(*args, **kwargs)
@@ -322,7 +324,7 @@ class ImportsMonitor:
     def install(cls) -> None:
         if cls._install_count == 0:
 
-            def _find_spec(*args, **kwargs):
+            def _find_spec(*args: Any, **kwargs: Any) -> Any:
                 spec = _original_find_spec(*args, **kwargs)
                 if spec is not None:
                     loader_class = spec.loader
@@ -360,7 +362,7 @@ class ImportsMonitor:
 
     @classmethod
     @contextmanager
-    def active(cls):
+    def active(cls) -> Iterator[None]:
         cls.install()
         try:
             yield
@@ -393,7 +395,7 @@ def _print_line(
     load_label: str = "",
     compile_label: str = "",
     exec_label: str = "",
-):
+) -> None:
     print(
         f"{total_label:>10} {create_label:>10} {load_label:>10} {compile_label:>10} {exec_label:>10} │ {label}"
     )
@@ -405,7 +407,7 @@ def _ms_to_label(ms: float | None) -> str:
     return f"{ms:6.2f} ms"
 
 
-def _print_tree(modules):
+def _print_tree(modules: list[Module]) -> None:
     _print_line("Module", "Total", "Creation", "Load", "Compile", "Exec")
 
     roots = [m for m in modules if m.parent is None]
@@ -421,7 +423,7 @@ def _print_tree(modules):
     _print_line("", total_label, create_label, load_label, compile_label, exec_label)
 
 
-def _print_node(m: Module, indent: int = 0):
+def _print_node(m: Module, indent: int = 0) -> None:
     label = ""
     label += "﹒" * indent
     label += m.name
