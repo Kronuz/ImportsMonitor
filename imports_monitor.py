@@ -131,6 +131,11 @@ class Module:
     parent: "Module | None" = field(default=None, repr=False)
     children: list["Module"] = field(default_factory=list, repr=False)
 
+    #: True when the module was imported before :meth:`ImportsMonitor.mark_boundary`
+    #: was called -- that is, during startup rather than lazily afterwards. A
+    #: caller that never marks a boundary sees every module as startup.
+    startup: bool = True
+
     failed: bool = False
 
     _create_module_duration: float = field(default=0.0, repr=False)
@@ -213,7 +218,20 @@ class ImportsMonitor:
     _lock: ClassVar[Lock] = Lock()
     _original_find_spec_func: ClassVar[Callable[..., Any] | None] = None
     _instrumented_loaders: ClassVar[dict[type, dict[str, Callable[..., Any]]]] = {}
+    _past_boundary: ClassVar[bool] = False
     _install_count: ClassVar[int] = 0
+
+    @classmethod
+    def mark_boundary(cls) -> None:
+        """Declare that startup is over.
+
+        Everything imported from here on is recorded with ``startup=False``. An
+        import before the boundary is startup cost; one after it is lazy-loading
+        behaviour, and conflating them makes both unreadable.
+
+        Idempotent, and safe to never call: without it every module is startup.
+        """
+        cls._past_boundary = True
 
     @classmethod
     def _get_thread_data(cls) -> ThreadState:
@@ -258,6 +276,7 @@ class ImportsMonitor:
                 idx=td.idx,
                 name=module.__name__,
                 parent=parent,
+                startup=not cls._past_boundary,
             )
             if hasattr(module.__spec__, "_create_module_duration"):
                 m._create_module_duration = module.__spec__._create_module_duration  # type: ignore
@@ -359,6 +378,10 @@ class ImportsMonitor:
 
             cls._instrumented_loaders.clear()
             cls._original_find_spec_func = None
+            # A fresh install starts before its own boundary, otherwise the
+            # second `active()` block in a process records everything as
+            # deferred because the first one marked the boundary.
+            cls._past_boundary = False
 
     @classmethod
     @contextmanager
