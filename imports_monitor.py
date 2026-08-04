@@ -149,6 +149,8 @@ class Module:
     _cached_load_ms: float | Type[NA] | None = field(default=NA, repr=False)
     _cached_compile_ms: float | Type[NA] | None = field(default=NA, repr=False)
     _cached_exec_ms: float | Type[NA] = field(default=NA, repr=False)
+    # Set by `exec_ms` when the phase arithmetic underflows.
+    _phase_underflow: bool = field(default=False, repr=False)
 
     @property
     def _excl_time(self) -> float:
@@ -202,6 +204,13 @@ class Module:
             _get_code_duration = self._get_code_duration
             if _get_code_duration is not None:
                 exec_time -= _get_code_duration
+            # Nested durations are measured independently, so they can still
+            # sum to slightly more than the window containing them. A negative
+            # duration is worse than a zero, and clamping silently is worse
+            # than both.
+            if exec_time < 0.0:
+                self._phase_underflow = True
+                exec_time = 0.0
             self._cached_exec_ms = exec_time * 1000
         return self._cached_exec_ms  # type: ignore
 
@@ -250,11 +259,26 @@ class ImportsMonitor:
         # from a spec. This is typically used for extension modules.
 
         def create_module(*args: Any, **kwargs: Any) -> Any:
+            td = cls._get_thread_data()
+            # A native module's initialisation can import other modules:
+            # `PyInit__decimal` imports `numbers`. Those complete before this
+            # module has a record of its own, so they are attached to whatever
+            # is on the stack -- the *grandparent* -- while their time is also
+            # inside the duration measured here. Left alone that double-counts
+            # them, and the grandparent's `exec_ms` goes negative.
+            top = td.stack[-1] if td.stack else None
+            mark = len(td.modules)
             start = time.perf_counter()
             try:
                 module = orig_create_module(*args, **kwargs)
             finally:
                 duration = time.perf_counter() - start
+                if top is not None:
+                    duration -= sum(
+                        nested._create_module_duration + nested._exec_module_duration
+                        for nested in td.modules[mark:]
+                        if nested.parent is top
+                    )
             spec = args[-1]  # we assume the last argument is the spec object
             assert isinstance(spec, bootstrap.ModuleSpec)
             spec._create_module_duration = duration  # type: ignore
@@ -272,9 +296,15 @@ class ImportsMonitor:
             td = cls._get_thread_data()
             parent = td.stack[-1] if td.stack else None
             td.idx += 1
+            # The spec name, not `module.__name__`: an extension module is free
+            # to report a different name, and some do. On CPython 3.12
+            # `_decimal.__name__` is `"decimal"`, so keying on `__name__` makes
+            # `decimal` appear as its own child. Fixed upstream in 3.14; the
+            # spec name is correct on every version.
+            spec_obj = getattr(module, '__spec__', None)
             m = Module(
                 idx=td.idx,
-                name=module.__name__,
+                name=getattr(spec_obj, 'name', None) or module.__name__,
                 parent=parent,
                 startup=not cls._past_boundary,
             )
